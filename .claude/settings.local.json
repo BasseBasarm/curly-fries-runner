@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__Claude_Preview__preview_start",
+      "Bash(npx --yes http-server --version)",
+      "Bash(npx --yes serve --version)",
+      "Bash(git init)",
+      "Bash(brew --prefix)",
+      "Bash(git version)",
+      "Bash(brew --version)",
+      "Bash(softwareupdate --list)",
+      "Bash(softwareupdate --install \"Command Line Tools for Xcode 26.3-26.3\")",
+      "Bash(git add index.html .claude/launch.json .claude/settings.local.json)",
+      "Bash(git commit:*)"
+    ]
+  }
+}

@@ -1,0 +1,1341 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Adam på Strøget – Curly Fries Runner</title>
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#000;display:flex;justify-content:center;align-items:center;height:100vh;overflow:hidden;font-family:'Press Start 2P',monospace}
+canvas{image-rendering:pixelated;image-rendering:crisp-edges}
+</style>
+</head>
+<body>
+<canvas id="g"></canvas>
+<script>
+// ================================================================
+//  ADAM PÅ STRØGET — Curly Fries Runner
+//  A retro side-scrolling arcade game
+// ================================================================
+
+// --- CONFIG ---
+const W = 960, H = 540;
+const GROUND = H - 90;
+const WORLD_W = 16000;
+const DIST_M = 800;
+const PX_M = WORLD_W / DIST_M;
+const GAME_DUR = 180;
+const GRAV = 1800;
+const JUMP_V = -700;
+const SPD = 290;
+const NRG_DRAIN = 0.042;
+const DRUNK_DECAY = 0.014;
+const BOOST_MULT = 1.85;
+const BOOST_DUR = 3.5;
+const FREEZE_DUR = 3;
+
+// --- CANVAS ---
+const C = document.getElementById('g');
+const X = C.getContext('2d');
+C.width = W; C.height = H;
+
+function resize(){
+  const r=W/H;let cw=window.innerWidth,ch=window.innerHeight;
+  if(cw/ch>r)cw=ch*r;else ch=cw/r;
+  C.style.width=cw+'px';C.style.height=ch+'px';
+}
+window.addEventListener('resize',resize);resize();
+
+// --- AUDIO ENGINE ---
+let AC=null;
+let masterGain=null;
+let musicGain=null;
+let sfxGain=null;
+let ambGain=null;
+let musicPlaying=false;
+let musicTimers=[];
+let ambOscs=[];
+let lastFootstep=0;
+
+function initAudio(){
+  if(!AC){
+    AC=new(window.AudioContext||window.webkitAudioContext)();
+    masterGain=AC.createGain();masterGain.gain.value=0.8;masterGain.connect(AC.destination);
+    musicGain=AC.createGain();musicGain.gain.value=0.18;musicGain.connect(masterGain);
+    sfxGain=AC.createGain();sfxGain.gain.value=0.35;sfxGain.connect(masterGain);
+    ambGain=AC.createGain();ambGain.gain.value=0.06;ambGain.connect(masterGain);
+  }
+}
+
+// Basic oscillator helper
+function snd(f,d,t,sl,dest,vol){
+  if(!AC)return;
+  const o=AC.createOscillator(),g=AC.createGain();
+  o.type=t||'square';
+  o.frequency.setValueAtTime(f,AC.currentTime);
+  if(sl)o.frequency.exponentialRampToValueAtTime(Math.max(20,f+sl),AC.currentTime+d);
+  g.gain.setValueAtTime(vol||0.5,AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+d);
+  o.connect(g);g.connect(dest||sfxGain);o.start();o.stop(AC.currentTime+d);
+}
+
+// Delayed note helper
+function sndAt(delay,f,d,t,sl,dest,vol){
+  if(!AC)return;
+  const now=AC.currentTime+delay;
+  const o=AC.createOscillator(),g=AC.createGain();
+  o.type=t||'square';
+  o.frequency.setValueAtTime(f,now);
+  if(sl)o.frequency.exponentialRampToValueAtTime(Math.max(20,f+sl),now+d);
+  g.gain.setValueAtTime(vol||0.5,now);
+  g.gain.exponentialRampToValueAtTime(0.001,now+d);
+  o.connect(g);g.connect(dest||sfxGain);o.start(now);o.stop(now+d);
+}
+
+// Noise burst helper (for percussive sounds)
+function noise(d,dest,vol){
+  if(!AC)return;
+  const buf=AC.createBuffer(1,AC.sampleRate*d,AC.sampleRate);
+  const data=buf.getChannelData(0);
+  for(let i=0;i<data.length;i++)data[i]=(Math.random()*2-1);
+  const src=AC.createBufferSource();src.buffer=buf;
+  const g=AC.createGain();
+  g.gain.setValueAtTime(vol||0.15,AC.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001,AC.currentTime+d);
+  const flt=AC.createBiquadFilter();flt.type='highpass';flt.frequency.value=3000;
+  src.connect(flt);flt.connect(g);g.connect(dest||sfxGain);
+  src.start();src.stop(AC.currentTime+d);
+}
+
+// --- SOUND EFFECTS (enhanced multi-layered) ---
+
+function sfxJump(){
+  snd(220,.06,'square',300);
+  snd(330,.1,'triangle',400,null,0.25);
+  noise(0.04,null,0.08);
+}
+
+function sfxCollect(){
+  // Sparkling coin-pickup arpeggio
+  snd(660,.06,'square',0);
+  sndAt(0.06,880,.06,'square',0);
+  sndAt(0.12,1100,.08,'square',0);
+  sndAt(0.18,1320,.15,'square',0,null,0.35);
+  sndAt(0.18,660,.15,'triangle',0,null,0.2);
+  noise(0.03,null,0.05);
+}
+
+function sfxBeer(){
+  // Bubbly glug sound
+  snd(160,.08,'sine',0);
+  sndAt(0.1,180,.08,'sine',0);
+  sndAt(0.2,150,.08,'sine',0);
+  sndAt(0.3,200,.12,'sine',-60,null,0.3);
+  // Fizz
+  noise(0.25,null,0.06);
+}
+
+function sfxBoost(){
+  // Ascending power-up whoosh
+  snd(200,.08,'sawtooth',800,null,0.3);
+  sndAt(0.06,300,.08,'sawtooth',700,null,0.3);
+  sndAt(0.12,500,.1,'sawtooth',600,null,0.3);
+  sndAt(0.2,700,.15,'square',400,null,0.25);
+  sndAt(0.3,900,.2,'square',200,null,0.2);
+  noise(0.15,null,0.1);
+}
+
+function sfxFriend(){
+  // Cheerful greeting jingle
+  snd(392,.1,'triangle',0,null,0.4);
+  sndAt(0.1,494,.1,'triangle',0,null,0.35);
+  sndAt(0.2,588,.15,'triangle',0,null,0.3);
+  sndAt(0.2,392,.15,'square',0,null,0.15);
+}
+
+function sfxHit(){
+  // Impact crunch
+  snd(80,.15,'sawtooth',-40,null,0.5);
+  sndAt(0.02,120,.1,'square',-60,null,0.3);
+  noise(0.12,null,0.2);
+}
+
+function sfxGameOver(){
+  // Descending sad melody
+  snd(440,.2,'square',0,null,0.4);
+  sndAt(0.25,392,.2,'square',0,null,0.35);
+  sndAt(0.5,330,.2,'square',0,null,0.3);
+  sndAt(0.75,262,.5,'square',-80,null,0.35);
+  sndAt(0.75,131,.5,'triangle',-40,null,0.2);
+}
+
+function sfxWin(){
+  // Victory fanfare
+  snd(523,.12,'square',0,null,0.3);
+  sndAt(0.12,523,.08,'square',0,null,0.25);
+  sndAt(0.22,659,.12,'square',0,null,0.3);
+  sndAt(0.38,784,.12,'square',0,null,0.3);
+  sndAt(0.52,1047,.35,'square',0,null,0.35);
+  sndAt(0.52,523,.35,'triangle',0,null,0.2);
+  // Harmony
+  sndAt(0.38,523,.5,'triangle',0,null,0.15);
+  sndAt(0.52,659,.35,'triangle',0,null,0.15);
+}
+
+function sfxFootstep(){
+  if(!AC)return;
+  const now=performance.now();
+  if(now-lastFootstep<130)return;
+  lastFootstep=now;
+  const f=rnd(100,160);
+  noise(0.04,null,0.08);
+  snd(f,.03,'triangle',-40,null,0.1);
+}
+
+function sfxMenuSelect(){
+  snd(440,.05,'square',220);
+  sndAt(0.05,660,.08,'square',110);
+}
+
+function sfxCountdown(){
+  snd(880,.08,'square',0,null,0.35);
+  sndAt(0.12,880,.08,'square',0,null,0.25);
+}
+
+// --- BACKGROUND MUSIC ---
+// Chiptune loop: Upbeat night-out melody in C major/A minor
+
+const MUSIC_BPM=140;
+const BEAT=60/MUSIC_BPM;
+
+// Melody notes (frequency, duration in beats, rest after in beats)
+const melodyA=[
+  [523,1,0],[587,0.5,0],[659,0.5,0],[784,1.5,0.5],
+  [659,1,0],[587,0.5,0],[523,0.5,0],[440,1.5,0.5],
+  [523,0.5,0],[587,0.5,0],[659,1,0],[587,0.5,0],[523,0.5,0],[494,1,0],[440,1,1],
+];
+const melodyB=[
+  [440,1,0],[523,0.5,0],[587,0.5,0],[659,1.5,0.5],
+  [587,1,0],[523,0.5,0],[494,0.5,0],[440,1.5,0.5],
+  [392,0.5,0],[440,0.5,0],[523,1,0],[587,0.5,0],[659,0.5,0],[784,1.5,0],[659,0.5,0.5],
+];
+
+// Bass line
+const bassA=[
+  [131,2,0],[165,2,0],[175,2,0],[131,1,0],[165,1,0],
+  [131,2,0],[110,2,0],[131,2,0],[165,1,0],[131,1,0],
+];
+const bassB=[
+  [110,2,0],[131,2,0],[147,2,0],[131,1,0],[110,1,0],
+  [98,2,0],[110,2,0],[131,2,0],[165,1,0],[131,1,0],
+];
+
+// Drum pattern (per beat: 1=kick, 2=snare, 3=hihat, 0=rest)
+const drumPat=[1,3,2,3,1,3,2,3,1,3,2,3,1,1,2,3];
+
+function playMusicLoop(){
+  if(!AC||musicPlaying)return;
+  musicPlaying=true;
+
+  function schedulePhrase(melody,bass,startBeat){
+    let t=startBeat;
+    // Melody (lead)
+    for(let n of melody){
+      sndAt(t*BEAT,n[0],n[1]*BEAT*0.85,'square',0,musicGain,0.45);
+      // Subtle harmony a 5th below
+      sndAt(t*BEAT,n[0]*0.667,n[1]*BEAT*0.6,'triangle',0,musicGain,0.12);
+      t+=n[1]+n[2];
+    }
+    // Bass
+    let bt=startBeat;
+    for(let n of bass){
+      sndAt(bt*BEAT,n[0],n[1]*BEAT*0.7,'triangle',0,musicGain,0.55);
+      bt+=n[1]+n[2];
+    }
+    // Drums
+    const totalBeats=Math.max(t-startBeat,bt-startBeat);
+    for(let i=0;i<Math.ceil(totalBeats);i++){
+      const di=i%drumPat.length;
+      const dt=startBeat+i;
+      if(drumPat[di]===1){
+        // Kick
+        sndAt(dt*BEAT,80,0.1,'sine',-50,musicGain,0.4);
+      }else if(drumPat[di]===2){
+        // Snare
+        if(AC){
+          const now=AC.currentTime+dt*BEAT;
+          const buf=AC.createBuffer(1,AC.sampleRate*0.08,AC.sampleRate);
+          const data=buf.getChannelData(0);
+          for(let j=0;j<data.length;j++)data[j]=Math.random()*2-1;
+          const src=AC.createBufferSource();src.buffer=buf;
+          const g=AC.createGain();g.gain.setValueAtTime(0.25,now);
+          g.gain.exponentialRampToValueAtTime(0.001,now+0.08);
+          const fl=AC.createBiquadFilter();fl.type='bandpass';fl.frequency.value=4000;fl.Q.value=1;
+          src.connect(fl);fl.connect(g);g.connect(musicGain);
+          src.start(now);src.stop(now+0.08);
+        }
+      }else if(drumPat[di]===3){
+        // Hi-hat
+        if(AC){
+          const now=AC.currentTime+dt*BEAT;
+          const buf=AC.createBuffer(1,AC.sampleRate*0.03,AC.sampleRate);
+          const data=buf.getChannelData(0);
+          for(let j=0;j<data.length;j++)data[j]=Math.random()*2-1;
+          const src=AC.createBufferSource();src.buffer=buf;
+          const g=AC.createGain();g.gain.setValueAtTime(0.1,now);
+          g.gain.exponentialRampToValueAtTime(0.001,now+0.03);
+          const fl=AC.createBiquadFilter();fl.type='highpass';fl.frequency.value=8000;
+          src.connect(fl);fl.connect(g);g.connect(musicGain);
+          src.start(now);src.stop(now+0.03);
+        }
+      }
+    }
+    return t;
+  }
+
+  function startLoop(){
+    if(!musicPlaying||state==='menu')return;
+    const endA=schedulePhrase(melodyA,bassA,0);
+    const endB=schedulePhrase(melodyB,bassB,endA);
+    const loopLen=(endA+endB)*BEAT*1000;
+    const tid=setTimeout(startLoop,loopLen-100);
+    musicTimers.push(tid);
+  }
+  startLoop();
+}
+
+function stopMusic(){
+  musicPlaying=false;
+  for(let t of musicTimers)clearTimeout(t);
+  musicTimers=[];
+}
+
+// --- AMBIENT CITY ---
+function startAmbient(){
+  if(!AC)return;
+  stopAmbient();
+  // Low city hum
+  const o1=AC.createOscillator();const g1=AC.createGain();
+  o1.type='sine';o1.frequency.value=55;g1.gain.value=0.3;
+  o1.connect(g1);g1.connect(ambGain);o1.start();
+  ambOscs.push(o1);
+  // Distant traffic rumble (filtered noise)
+  const buf=AC.createBuffer(1,AC.sampleRate*4,AC.sampleRate);
+  const data=buf.getChannelData(0);
+  for(let i=0;i<data.length;i++)data[i]=Math.random()*2-1;
+  const src=AC.createBufferSource();src.buffer=buf;src.loop=true;
+  const fl=AC.createBiquadFilter();fl.type='lowpass';fl.frequency.value=200;
+  const g2=AC.createGain();g2.gain.value=0.4;
+  src.connect(fl);fl.connect(g2);g2.connect(ambGain);src.start();
+  ambOscs.push(src);
+}
+
+function stopAmbient(){
+  for(let o of ambOscs){try{o.stop()}catch(e){}}
+  ambOscs=[];
+}
+
+// Countdown warning (plays when time is running low)
+let lastCountdown=0;
+function checkCountdown(){
+  if(!AC)return;
+  const hrs=(gTime/GAME_DUR)*6;
+  if(hrs>4.5){
+    const now=performance.now();
+    if(now-lastCountdown>2000){
+      lastCountdown=now;
+      sfxCountdown();
+    }
+  }
+}
+
+// --- INPUT ---
+const K={};
+document.addEventListener('keydown',e=>{
+  K[e.code]=true;initAudio();
+  if(['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code))e.preventDefault();
+  if(e.code==='Enter'||e.code==='Space'){
+    if(state==='menu')startGame();
+    else if(state==='gameover'||state==='win')state='menu';
+  }
+});
+document.addEventListener('keyup',e=>{K[e.code]=false});
+
+// --- STATE ---
+let state='menu';
+let P,cam,items,obst,blds,lamps,stars,parts,gTime;
+
+// --- UTILS ---
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const rndI=(a,b)=>Math.floor(rnd(a,b+1));
+const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
+
+// --- COBBLESTONE PATTERN ---
+let cobble=null;
+function genCobble(){
+  const cv=document.createElement('canvas');cv.width=80;cv.height=40;
+  const c=cv.getContext('2d');
+  const cols=['#3d3530','#4a413a','#352e28','#443c35','#3a3430','#4f4740'];
+  for(let row=0;row<5;row++){
+    const off=(row%2)*8;
+    for(let col=0;col<6;col++){
+      c.fillStyle=cols[rndI(0,cols.length-1)];
+      const sx=col*14+off, sy=row*8;
+      c.fillRect(sx+1,sy+1,12,6);
+      c.fillStyle='rgba(0,0,0,0.15)';
+      c.fillRect(sx,sy,14,1);c.fillRect(sx,sy,1,8);
+    }
+  }
+  cobble=cv;
+}
+
+// --- WORLD GENERATION ---
+function genWorld(){
+  blds=[];
+  let bx=-200;
+  while(bx<WORLD_W+400){
+    const bw=rndI(90,200),bh=rndI(160,400);
+    const fl=Math.floor(bh/45),co=Math.floor(bw/32);
+    let wins=[];
+    for(let f=0;f<fl;f++)for(let c=0;c<co;c++){
+      wins.push({rx:8+c*32,ry:12+f*45,lit:Math.random()<0.3,
+        color:`hsl(${rndI(25,55)},80%,${rndI(45,70)}%)`});
+    }
+    let sign=null;
+    if(Math.random()<0.18){
+      const ss=['7-ELEVEN','BURGER KING','KEBAB','PIZZA','BAR','CAFÉ','NETTO','KIOSK'];
+      sign={text:ss[rndI(0,ss.length-1)],color:`hsl(${rndI(0,360)},100%,60%)`,
+        y:rndI(25,Math.min(bh-50,120))};
+    }
+    blds.push({x:bx,w:bw,h:bh,
+      color:`hsl(${rndI(210,260)},${rndI(10,25)}%,${rndI(8,16)}%)`,
+      windows:wins,sign});
+    bx+=bw+rndI(3,18);
+  }
+
+  lamps=[];
+  for(let lx=180;lx<WORLD_W;lx+=rndI(220,380))lamps.push({x:lx});
+
+  stars=[];
+  for(let i=0;i<250;i++)stars.push({x:rnd(0,WORLD_W*0.6),y:rnd(5,H*0.35),sz:rnd(1,2.5),tw:rnd(0,6.28)});
+
+  items=[];
+  for(let ix=400;ix<WORLD_W-500;ix+=rndI(130,260)){
+    const r=Math.random();
+    let type;
+    if(r<0.45)type='curlyFries';
+    else if(r<0.67)type='beer';
+    else if(r<0.83)type='energyDrink';
+    else type='oldFriend';
+    const iw=type==='oldFriend'?38:30;
+    const ih=type==='oldFriend'?62:30;
+    items.push({type,x:ix,y:GROUND-ih,w:iw,h:ih,collected:false,bob:rnd(0,6.28)});
+  }
+
+  obst=[];
+  for(let ox=550;ox<WORLD_W-600;ox+=rndI(350,700)){
+    if(items.some(i=>Math.abs(i.x-ox)<70))continue;
+    obst.push({x:ox,y:GROUND-32,w:36,h:32,type:Math.random()<0.5?'cone':'barrier'});
+  }
+}
+
+// --- START GAME ---
+function startGame(){
+  state='playing';gTime=0;lastCountdown=0;
+  P={x:120,y:GROUND-68,vx:0,vy:0,w:44,h:68,
+    onG:true,nrg:0.8,drunk:0.1,
+    boost:false,bTimer:0,
+    frozen:false,fTimer:0,fText:'',
+    wf:0,wt:0,facing:1,
+    hit:false,hTimer:0,reason:''};
+  cam={x:0};parts=[];
+  if(!cobble)genCobble();
+  genWorld();
+  sfxMenuSelect();
+  stopMusic();
+  setTimeout(()=>{playMusicLoop();startAmbient()},300);
+}
+
+// --- UPDATE ---
+function update(dt){
+  gTime+=dt;
+  const hrs=(gTime/GAME_DUR)*6;
+  if(hrs>=6){state='gameover';stopMusic();stopAmbient();sfxGameOver();P.reason='Tiden er udløbet! Bussen kørte...';return}
+
+  P.nrg-=NRG_DRAIN*dt;
+  if(P.nrg<=0){P.nrg=0;state='gameover';stopMusic();stopAmbient();sfxGameOver();P.reason='Adam løb tør for energi!';return}
+
+  P.drunk=Math.max(0,P.drunk-DRUNK_DECAY*dt);
+
+  if(P.frozen){P.fTimer-=dt;if(P.fTimer<=0)P.frozen=false}
+  if(P.boost){P.bTimer-=dt;if(P.bTimer<=0)P.boost=false}
+  if(P.hit){P.hTimer-=dt;if(P.hTimer<=0)P.hit=false}
+
+  // Movement
+  if(!P.frozen){
+    let md=0;
+    if(K['ArrowRight']||K['KeyD'])md=1;
+    if(K['ArrowLeft']||K['KeyA'])md=-1;
+
+    // Drunk control glitch
+    if(P.drunk>0.4&&Math.random()<P.drunk*0.015)md=-md;
+
+    let spd=SPD*(P.boost?BOOST_MULT:1)*(1-P.drunk*0.2);
+    P.vx=md*spd;
+    P.vx+=Math.sin(gTime*2.5)*P.drunk*90;
+
+    if(md!==0)P.facing=md;
+    if((K['ArrowUp']||K['Space']||K['KeyW'])&&P.onG){P.vy=JUMP_V;P.onG=false;sfxJump()}
+  }else{P.vx=0}
+
+  if(!P.onG)P.vy+=GRAV*dt;
+  P.x+=P.vx*dt;P.y+=P.vy*dt;
+
+  if(P.y>=GROUND-P.h){P.y=GROUND-P.h;P.vy=0;P.onG=true}
+  P.x=clamp(P.x,0,WORLD_W-P.w);
+
+  // Walk anim + footsteps
+  if(Math.abs(P.vx)>20&&P.onG&&!P.frozen){
+    P.wt+=dt;if(P.wt>0.12){P.wt=0;P.wf=(P.wf+1)%4;sfxFootstep()}
+  }else if(P.onG){P.wf=0;P.wt=0}
+
+  const dist=P.x/PX_M;
+  if(dist>=DIST_M){state='win';stopMusic();stopAmbient();sfxWin();return}
+
+  // Countdown warning when time is running low
+  checkCountdown();
+
+  cam.x=clamp(P.x-W*0.3,0,WORLD_W-W);
+
+  // Item collision
+  for(let it of items){
+    if(it.collected)continue;
+    if(P.x<it.x+it.w&&P.x+P.w>it.x&&P.y<it.y+it.h&&P.y+P.h>it.y){
+      it.collected=true;
+      pickup(it);
+    }
+  }
+
+  // Obstacle collision
+  if(!P.hit){
+    for(let o of obst){
+      if(P.x+P.w>o.x&&P.x<o.x+o.w&&P.y+P.h>o.y&&P.y<o.y+o.h){
+        if(P.vy>=0&&P.y+P.h-o.y<18){P.y=o.y-P.h;P.vy=0;P.onG=true}
+        else{P.nrg-=0.08;P.hit=true;P.hTimer=0.8;P.vx=-120;sfxHit();addP(o.x,o.y,'Av!','#ff4444')}
+      }
+    }
+  }
+
+  // Particles
+  for(let i=parts.length-1;i>=0;i--){
+    parts[i].y+=parts[i].vy*dt;
+    parts[i].life-=dt;
+    if(parts[i].life<=0)parts.splice(i,1);
+  }
+}
+
+function pickup(it){
+  switch(it.type){
+    case'curlyFries':P.nrg=Math.min(1,P.nrg+0.22);addP(it.x,it.y-10,'+Energi!','#FFD700');sfxCollect();break;
+    case'beer':P.drunk=Math.min(1,P.drunk+0.22);addP(it.x,it.y-10,'+Fuld!','#bb66ff');sfxBeer();break;
+    case'energyDrink':P.boost=true;P.bTimer=BOOST_DUR;addP(it.x,it.y-10,'SPEED!','#00ffff');sfxBoost();break;
+    case'oldFriend':P.frozen=true;P.fTimer=FREEZE_DUR;
+      P.fText=['Heeey!','Længe siden!','Ska\' vi i byen?','Hvad laver du?!'][rndI(0,3)];
+      addP(it.x,it.y-40,P.fText,'#ffffff');sfxFriend();break;
+  }
+}
+function addP(x,y,t,c){parts.push({x,y,text:t,color:c,vy:-55,life:1.8})}
+
+// ========================
+//  DRAWING
+// ========================
+
+function draw(){
+  X.clearRect(0,0,W,H);
+  if(state==='menu'){drawMenu();return}
+  if(state==='gameover'){drawGameOverScreen();return}
+  if(state==='win'){drawWinScreen();return}
+
+  X.save();
+  // Drunk screen wobble
+  if(P.drunk>0.15){
+    const wx=Math.sin(gTime*2.2)*P.drunk*6;
+    const wy=Math.sin(gTime*1.8)*P.drunk*3;
+    X.translate(wx,wy);
+  }
+  drawSky();drawStars();drawMoon();drawBuildings();drawLamps();drawGroundArea();drawBus();drawObstacles();drawItems();drawPlayerSprite();drawParticles();
+  X.restore();
+
+  // Overlays
+  if(P.drunk>0.25){X.fillStyle=`rgba(80,0,140,${P.drunk*0.12})`;X.fillRect(0,0,W,H)}
+  if(P.boost){X.fillStyle=`rgba(0,255,255,${0.04+Math.sin(gTime*12)*0.03})`;X.fillRect(0,0,W,H);drawSpeedLines()}
+  if(P.frozen){X.fillStyle='rgba(255,255,255,0.07)';X.fillRect(0,0,W,H);drawSpeechBubble()}
+
+  drawHUD();
+}
+
+// --- SKY ---
+function drawSky(){
+  const g=X.createLinearGradient(0,0,0,GROUND);
+  g.addColorStop(0,'#080820');g.addColorStop(0.5,'#0c0c2e');g.addColorStop(1,'#121240');
+  X.fillStyle=g;X.fillRect(0,0,W,GROUND);
+}
+
+// --- STARS ---
+function drawStars(){
+  for(let s of stars){
+    const sx=s.x-cam.x*0.08;
+    if(sx<-4||sx>W+4)continue;
+    const a=0.4+0.5*Math.sin(gTime*1.8+s.tw);
+    X.fillStyle=`rgba(255,255,240,${a})`;
+    X.fillRect(sx,s.y,s.sz,s.sz);
+  }
+}
+
+// --- MOON ---
+function drawMoon(){
+  const mx=W*0.82-cam.x*0.015;
+  X.fillStyle='#fffde0';X.beginPath();X.arc(mx,55,22,0,6.28);X.fill();
+  X.fillStyle='#080820';X.beginPath();X.arc(mx+7,50,18,0,6.28);X.fill();
+}
+
+// --- BUILDINGS ---
+function drawBuildings(){
+  for(let b of blds){
+    const bx=b.x-cam.x*0.65;
+    if(bx+b.w<-20||bx>W+20)continue;
+    const by=GROUND-b.h;
+
+    X.fillStyle=b.color;
+    X.fillRect(bx,by,b.w,b.h);
+
+    // Rooftop edge
+    X.fillStyle='rgba(255,255,255,0.04)';
+    X.fillRect(bx,by,b.w,3);
+
+    // Windows
+    for(let w of b.windows){
+      if(w.lit){
+        X.fillStyle=w.color;
+        X.shadowBlur=6;X.shadowColor=w.color;
+        X.fillRect(bx+w.rx,by+w.ry,16,20);
+        X.shadowBlur=0;
+      }else{
+        X.fillStyle='rgba(20,20,40,0.7)';
+        X.fillRect(bx+w.rx,by+w.ry,16,20);
+      }
+      X.strokeStyle='rgba(0,0,0,0.3)';X.lineWidth=1;
+      X.strokeRect(bx+w.rx,by+w.ry,16,20);
+    }
+
+    // Neon sign
+    if(b.sign){
+      X.save();
+      X.font='7px "Press Start 2P"';
+      const tw=X.measureText(b.sign.text).width;
+      const sx=bx+b.w/2-tw/2-4;
+      const sy=by+b.sign.y;
+      X.fillStyle='rgba(0,0,0,0.7)';
+      X.fillRect(sx-3,sy-2,tw+6,14);
+      X.shadowBlur=8+Math.sin(gTime*3+b.x)*3;
+      X.shadowColor=b.sign.color;
+      X.fillStyle=b.sign.color;
+      X.fillText(b.sign.text,sx,sy+8);
+      X.shadowBlur=0;
+      X.restore();
+    }
+  }
+}
+
+// --- STREET LAMPS ---
+function drawLamps(){
+  for(let l of lamps){
+    const lx=l.x-cam.x;
+    if(lx<-30||lx>W+30)continue;
+
+    // Pole
+    X.fillStyle='#3a3a3a';
+    X.fillRect(lx,GROUND-110,4,110);
+
+    // Arm
+    X.fillRect(lx-8,GROUND-112,20,4);
+
+    // Lamp housing
+    X.fillStyle='#555';
+    X.fillRect(lx-6,GROUND-118,16,8);
+
+    // Light glow
+    X.save();
+    const grd=X.createRadialGradient(lx+2,GROUND-100,2,lx+2,GROUND-60,80);
+    grd.addColorStop(0,'rgba(255,230,150,0.25)');
+    grd.addColorStop(1,'rgba(255,230,150,0)');
+    X.fillStyle=grd;
+    X.fillRect(lx-80,GROUND-130,164,140);
+    X.restore();
+
+    // Lamp bulb
+    X.fillStyle='#ffe890';
+    X.shadowBlur=12;X.shadowColor='#ffe890';
+    X.fillRect(lx-2,GROUND-114,8,4);
+    X.shadowBlur=0;
+  }
+}
+
+// --- GROUND ---
+function drawGroundArea(){
+  // Cobblestone
+  if(cobble){
+    const pat=X.createPattern(cobble,'repeat');
+    X.save();
+    X.translate(-cam.x%80,0);
+    X.fillStyle=pat;
+    X.fillRect(cam.x%80-80,GROUND,W+160,H-GROUND);
+    X.restore();
+  }else{
+    X.fillStyle='#3a3530';
+    X.fillRect(0,GROUND,W,H-GROUND);
+  }
+  // Curb line
+  X.fillStyle='#555045';
+  X.fillRect(0,GROUND,W,3);
+}
+
+// --- BUS ---
+function drawBus(){
+  const busX=WORLD_W-280-cam.x;
+  if(busX>W+50||busX<-250)return;
+
+  // Bus body
+  X.fillStyle='#1a4a8a';
+  X.fillRect(busX,GROUND-90,200,80);
+
+  // Yellow stripe
+  X.fillStyle='#f0c030';
+  X.fillRect(busX,GROUND-50,200,8);
+
+  // Roof
+  X.fillStyle='#15407a';
+  X.fillRect(busX+5,GROUND-96,190,8);
+
+  // Windows
+  X.fillStyle='#aaddff';
+  X.shadowBlur=4;X.shadowColor='#aaddff';
+  for(let i=0;i<5;i++){
+    X.fillRect(busX+15+i*36,GROUND-85,28,25);
+  }
+  X.shadowBlur=0;
+
+  // Door
+  X.fillStyle='#0d3060';
+  X.fillRect(busX+8,GROUND-80,18,68);
+  X.fillStyle='#80bbee';
+  X.fillRect(busX+10,GROUND-75,14,40);
+
+  // Wheels
+  X.fillStyle='#222';
+  X.beginPath();X.arc(busX+40,GROUND-2,14,0,6.28);X.fill();
+  X.beginPath();X.arc(busX+160,GROUND-2,14,0,6.28);X.fill();
+  X.fillStyle='#444';
+  X.beginPath();X.arc(busX+40,GROUND-2,8,0,6.28);X.fill();
+  X.beginPath();X.arc(busX+160,GROUND-2,8,0,6.28);X.fill();
+
+  // Route number
+  X.fillStyle='#f0c030';
+  X.font='bold 14px "Press Start 2P"';
+  X.shadowBlur=4;X.shadowColor='#f0c030';
+  X.fillText('5A',busX+145,GROUND-70);
+  X.shadowBlur=0;
+
+  // Destination
+  X.font='7px "Press Start 2P"';
+  X.fillStyle='#ffa500';
+  X.fillText('NØRREPORT',busX+55,GROUND-92);
+
+  // Bus stop sign
+  X.fillStyle='#cc0000';
+  const signX=busX-25;
+  X.fillRect(signX,GROUND-130,4,130);
+  X.fillRect(signX-12,GROUND-135,28,22);
+  X.fillStyle='#fff';
+  X.font='5px "Press Start 2P"';
+  X.fillText('BUS',signX-8,GROUND-120);
+}
+
+// --- OBSTACLES ---
+function drawObstacles(){
+  for(let o of obst){
+    const ox=o.x-cam.x;
+    if(ox<-40||ox>W+40)continue;
+    if(o.type==='cone'){
+      // Traffic cone
+      X.fillStyle='#ff6600';
+      X.beginPath();X.moveTo(ox+18,o.y-cam.x*0+GROUND-32);
+      X.lineTo(ox+28,GROUND);X.lineTo(ox+8,GROUND);X.closePath();X.fill();
+      X.fillStyle='#fff';
+      X.fillRect(ox+12,GROUND-22,12,4);
+      X.fillRect(ox+10,GROUND-12,16,4);
+    }else{
+      // Barrier
+      X.fillStyle='#cc3333';
+      X.fillRect(ox,GROUND-28,36,6);
+      X.fillStyle='#fff';
+      for(let i=0;i<3;i++)X.fillRect(ox+4+i*12,GROUND-28,6,6);
+      X.fillStyle='#888';
+      X.fillRect(ox+4,GROUND-22,4,22);
+      X.fillRect(ox+28,GROUND-22,4,22);
+    }
+  }
+}
+
+// --- ITEMS ---
+function drawItems(){
+  for(let it of items){
+    if(it.collected)continue;
+    const ix=it.x-cam.x;
+    if(ix<-40||ix>W+40)continue;
+    const bob=Math.sin(gTime*3+it.bob)*4;
+
+    switch(it.type){
+      case'curlyFries':drawCurlyFries(ix,it.y+bob);break;
+      case'beer':drawBeer(ix,it.y+bob);break;
+      case'energyDrink':drawEnergyDrink(ix,it.y+bob);break;
+      case'oldFriend':drawFriend(ix,it.y);break;
+    }
+  }
+}
+
+function drawCurlyFries(x,y){
+  X.save();
+  // Glow
+  const gl=8+Math.sin(gTime*5)*4;
+  X.shadowBlur=gl;X.shadowColor='#FFD700';
+
+  // Container
+  X.fillStyle='#cc2200';
+  X.fillRect(x+4,y+10,22,18);
+  X.fillStyle='#dd3311';
+  X.fillRect(x+6,y+8,18,4);
+
+  // Fries sticking out
+  X.shadowBlur=gl+4;X.shadowColor='#FFD700';
+  X.fillStyle='#FFD700';
+  // Curly shape - several wavy fries
+  for(let i=0;i<5;i++){
+    const fx=x+7+i*4;
+    const fy=y+8;
+    X.fillRect(fx,fy-8+Math.sin(i*1.2)*3,3,10);
+    X.fillRect(fx+1,fy-12+Math.sin(i*1.5+1)*2,2,6);
+  }
+  X.shadowBlur=0;
+
+  // Sparkle
+  const sp=Math.sin(gTime*6)*0.7+0.3;
+  X.fillStyle=`rgba(255,255,200,${sp})`;
+  X.fillRect(x+rndI(6,22),y+rndI(0,8),2,2);
+
+  X.restore();
+}
+
+function drawBeer(x,y){
+  // Glass
+  X.fillStyle='#daa520';
+  X.fillRect(x+6,y+6,18,20);
+  // Foam
+  X.fillStyle='#fff8e0';
+  X.fillRect(x+5,y+3,20,6);
+  // Handle
+  X.fillStyle='#c4972a';
+  X.fillRect(x+24,y+10,5,3);
+  X.fillRect(x+27,y+10,3,12);
+  X.fillRect(x+24,y+20,5,3);
+  // Glass highlight
+  X.fillStyle='rgba(255,255,255,0.3)';
+  X.fillRect(x+8,y+8,3,16);
+}
+
+function drawEnergyDrink(x,y){
+  // Can
+  X.fillStyle='#1a1a2e';
+  X.fillRect(x+7,y+4,16,24);
+  // Top
+  X.fillStyle='#333';
+  X.fillRect(x+8,y+2,14,4);
+  // Label
+  X.fillStyle='#00ddff';
+  X.fillRect(x+8,y+8,14,12);
+  // Lightning bolt
+  X.fillStyle='#ffff00';
+  X.beginPath();
+  X.moveTo(x+17,y+8);X.lineTo(x+13,y+15);X.lineTo(x+16,y+15);
+  X.lineTo(x+12,y+22);X.lineTo(x+20,y+13);X.lineTo(x+17,y+13);
+  X.lineTo(x+20,y+8);X.closePath();X.fill();
+  // Glow
+  X.save();X.shadowBlur=6;X.shadowColor='#00ddff';
+  X.fillStyle='rgba(0,220,255,0.01)';X.fillRect(x+7,y+4,16,24);
+  X.restore();
+}
+
+function drawFriend(x,y){
+  const s=3;
+  // Simple pixel person (different from Adam - lighter hair, no beard)
+  // Hair
+  X.fillStyle='#8a6030';
+  X.fillRect(x+4*s,y,5*s,2*s);
+  X.fillRect(x+3*s,y+2*s,7*s,2*s);
+  // Face
+  X.fillStyle='#ddb088';
+  X.fillRect(x+3*s,y+4*s,7*s,3*s);
+  // Eyes
+  X.fillStyle='#222';
+  X.fillRect(x+4*s,y+5*s,s,s);
+  X.fillRect(x+8*s,y+5*s,s,s);
+  // Mouth (smiling)
+  X.fillRect(x+5*s,y+6*s,3*s,s);
+  // Body (red jacket)
+  X.fillStyle='#cc3333';
+  X.fillRect(x+2*s,y+7*s,9*s,6*s);
+  // Pants
+  X.fillStyle='#2244aa';
+  X.fillRect(x+3*s,y+13*s,3*s,5*s);
+  X.fillRect(x+7*s,y+13*s,3*s,5*s);
+  // Shoes
+  X.fillStyle='#333';
+  X.fillRect(x+2*s,y+18*s,4*s,2*s);
+  X.fillRect(x+7*s,y+18*s,4*s,2*s);
+
+  // Wave hand
+  const wave=Math.sin(gTime*4)*0.3;
+  X.fillStyle='#ddb088';
+  X.fillRect(x+11*s,y+(5+wave)*s,2*s,2*s);
+  X.fillStyle='#cc3333';
+  X.fillRect(x+11*s,y+(7+wave*0.5)*s,2*s,2*s);
+
+  // "!" indicator
+  const a=0.5+Math.sin(gTime*4)*0.5;
+  X.fillStyle=`rgba(255,255,0,${a})`;
+  X.font='10px "Press Start 2P"';
+  X.fillText('!',x+5*s,y-6);
+}
+
+// --- PLAYER SPRITE ---
+function drawPlayerSprite(){
+  const px=P.x-cam.x;
+  const py=P.y;
+  const s=3;
+
+  // Hit flash
+  if(P.hit&&Math.floor(gTime*15)%2===0)return;
+
+  X.save();
+
+  // Drunk body wobble
+  if(P.drunk>0.1){
+    const ang=Math.sin(gTime*3.5)*P.drunk*0.12;
+    X.translate(px+P.w/2,py+P.h);
+    X.rotate(ang);
+    X.translate(-(px+P.w/2),-(py+P.h));
+  }
+
+  const f=P.facing;
+  const cx=f===1?px:px; // no flip needed, we draw directionally
+
+  // --- HAIR (messy, curly, dark brown) ---
+  X.fillStyle='#3a2010';
+  // Main hair
+  X.fillRect(px+3*s,py,8*s,s);
+  X.fillRect(px+2*s,py+s,10*s,s);
+  X.fillRect(px+s,py+2*s,12*s,2*s);
+  // Messy tufts
+  X.fillStyle='#4a2a15';
+  X.fillRect(px+4*s,py-s,2*s,s);
+  X.fillRect(px+8*s,py-s,3*s,s);
+  X.fillRect(px+11*s,py,2*s,s);
+  X.fillRect(px+s,py+s,s,s);
+  // More curl detail
+  X.fillStyle='#3a2010';
+  X.fillRect(px+6*s,py-s,s,s);
+
+  // --- FACE ---
+  X.fillStyle='#d4a574';
+  X.fillRect(px+2*s,py+4*s,10*s,3*s);
+
+  // --- EYES ---
+  X.fillStyle='#fff';
+  X.fillRect(px+4*s,py+4*s,2*s,s);
+  X.fillRect(px+8*s,py+4*s,2*s,s);
+  // Pupils
+  X.fillStyle='#1a2040';
+  const lookOff=f===1?s:0;
+  X.fillRect(px+4*s+lookOff,py+4*s,s,s);
+  X.fillRect(px+8*s+lookOff,py+4*s,s,s);
+
+  // Drunk eyes (half closed)
+  if(P.drunk>0.5){
+    X.fillStyle='#d4a574';
+    X.fillRect(px+4*s,py+4*s,2*s,Math.floor(P.drunk*0.6*s));
+    X.fillRect(px+8*s,py+4*s,2*s,Math.floor(P.drunk*0.6*s));
+  }
+
+  // --- NOSE ---
+  X.fillStyle='#c49464';
+  X.fillRect(px+6*s,py+5*s,2*s,s);
+
+  // --- BEARD ---
+  X.fillStyle='#2a1508';
+  X.fillRect(px+2*s,py+7*s,10*s,2*s);
+  X.fillRect(px+3*s,py+9*s,8*s,s);
+  X.fillRect(px+4*s,py+10*s,6*s,s);
+
+  // --- JACKET (dark navy) ---
+  X.fillStyle='#1a1a38';
+  X.fillRect(px+s,py+11*s,12*s,5*s);
+
+  // --- T-SHIRT peek ---
+  X.fillStyle='#1a3a4a';
+  X.fillRect(px+5*s,py+11*s,4*s,2*s);
+
+  // Jacket collar
+  X.fillStyle='#222248';
+  X.fillRect(px+4*s,py+11*s,s,s);
+  X.fillRect(px+9*s,py+11*s,s,s);
+
+  // --- HANDS (skin) ---
+  X.fillStyle='#c49464';
+  X.fillRect(px,py+15*s,2*s,2*s);
+  X.fillRect(px+12*s,py+15*s,2*s,2*s);
+
+  // --- PANTS ---
+  X.fillStyle='#12122a';
+  const wf=P.wf;
+
+  if(!P.onG){
+    // Jumping - legs tucked
+    X.fillRect(px+2*s,py+16*s,10*s,2*s);
+    X.fillRect(px+3*s,py+18*s,3*s,2*s);
+    X.fillRect(px+8*s,py+18*s,3*s,2*s);
+  }else if(wf===0||wf===2){
+    // Standing / mid stride
+    X.fillRect(px+3*s,py+16*s,8*s,2*s);
+    X.fillRect(px+3*s,py+18*s,3*s,2*s);
+    X.fillRect(px+8*s,py+18*s,3*s,2*s);
+  }else if(wf===1){
+    // Walk 1 - left leg forward
+    X.fillRect(px+2*s,py+16*s,3*s,4*s);
+    X.fillRect(px+9*s,py+16*s,3*s,3*s);
+  }else{
+    // Walk 2 - right leg forward
+    X.fillRect(px+3*s,py+16*s,3*s,3*s);
+    X.fillRect(px+9*s,py+16*s,3*s,4*s);
+  }
+
+  // --- SHOES ---
+  X.fillStyle='#0a0a18';
+  if(!P.onG){
+    X.fillRect(px+3*s,py+20*s,3*s,s);
+    X.fillRect(px+8*s,py+20*s,3*s,s);
+  }else if(wf===0||wf===2){
+    X.fillRect(px+2*s,py+20*s,4*s,2*s);
+    X.fillRect(px+8*s,py+20*s,4*s,2*s);
+  }else if(wf===1){
+    X.fillRect(px+s,py+20*s,4*s,2*s);
+    X.fillRect(px+9*s,py+19*s,4*s,2*s);
+  }else{
+    X.fillRect(px+2*s,py+19*s,4*s,2*s);
+    X.fillRect(px+9*s,py+20*s,4*s,2*s);
+  }
+
+  X.restore();
+}
+
+// --- PARTICLES ---
+function drawParticles(){
+  for(let p of parts){
+    const px=p.x-cam.x;
+    const a=clamp(p.life/0.8,0,1);
+    X.save();
+    X.globalAlpha=a;
+    X.font='9px "Press Start 2P"';
+    X.fillStyle=p.color;
+    X.shadowBlur=4;X.shadowColor=p.color;
+    X.fillText(p.text,px,p.y);
+    X.shadowBlur=0;
+    X.restore();
+  }
+}
+
+// --- SPEED LINES ---
+function drawSpeedLines(){
+  X.save();
+  X.globalAlpha=0.3;
+  X.strokeStyle='#00ffff';
+  X.lineWidth=2;
+  for(let i=0;i<8;i++){
+    const ly=rnd(50,GROUND-10);
+    const lx=rnd(0,W);
+    X.beginPath();X.moveTo(lx,ly);X.lineTo(lx-rnd(30,80),ly);X.stroke();
+  }
+  X.restore();
+}
+
+// --- SPEECH BUBBLE ---
+function drawSpeechBubble(){
+  if(!P.frozen)return;
+  const bx=P.x-cam.x+P.w/2;
+  const by=P.y-25;
+  const txt=P.fText;
+  X.save();
+  X.font='7px "Press Start 2P"';
+  const tw=X.measureText(txt).width;
+  // Bubble bg
+  X.fillStyle='#fff';
+  X.beginPath();
+  X.moveTo(bx-tw/2-8,by-14);
+  X.lineTo(bx+tw/2+8,by-14);
+  X.lineTo(bx+tw/2+8,by+4);
+  X.lineTo(bx+4,by+4);
+  X.lineTo(bx,by+12);
+  X.lineTo(bx-4,by+4);
+  X.lineTo(bx-tw/2-8,by+4);
+  X.closePath();X.fill();
+  X.strokeStyle='#333';X.lineWidth=1;X.stroke();
+  // Text
+  X.fillStyle='#222';
+  X.fillText(txt,bx-tw/2,by);
+  X.restore();
+}
+
+// --- HUD ---
+function drawHUD(){
+  const pad=12;
+
+  // Energy bar
+  X.fillStyle='rgba(0,0,0,0.6)';
+  X.fillRect(pad,pad,180,22);
+  X.strokeStyle='#4a4';X.lineWidth=1;X.strokeRect(pad,pad,180,22);
+  const nrgW=176*clamp(P.nrg,0,1);
+  const nrgCol=P.nrg>0.5?'#44cc44':P.nrg>0.25?'#ccaa22':'#cc3333';
+  X.fillStyle=nrgCol;
+  X.fillRect(pad+2,pad+2,nrgW,18);
+  X.font='8px "Press Start 2P"';X.fillStyle='#fff';
+  X.fillText('ENERGI',pad+5,pad+15);
+
+  // Drunkenness
+  X.fillStyle='rgba(0,0,0,0.6)';
+  X.fillRect(W-pad-180,pad,180,22);
+  X.strokeStyle='#a4a';X.lineWidth=1;X.strokeRect(W-pad-180,pad,180,22);
+  const dW=176*clamp(P.drunk,0,1);
+  X.fillStyle=`hsl(${280-P.drunk*40},80%,${50+P.drunk*20}%)`;
+  X.fillRect(W-pad-178,pad+2,dW,18);
+  X.fillStyle='#fff';
+  X.fillText('FULD',W-pad-175,pad+15);
+
+  // Clock
+  const hrs=(gTime/GAME_DUR)*6;
+  let h=23+Math.floor(hrs);
+  let m=Math.floor((hrs%1)*60);
+  if(h>=24)h-=24;
+  const timeStr=String(h).padStart(2,'0')+':'+String(m).padStart(2,'0');
+  X.fillStyle='rgba(0,0,0,0.6)';
+  X.fillRect(W/2-55,pad,110,24);
+  X.strokeStyle='#aaa';X.strokeRect(W/2-55,pad,110,24);
+  X.font='12px "Press Start 2P"';
+  const timeCol=hrs>4.5?'#ff4444':'#ffffff';
+  X.fillStyle=timeCol;
+  X.fillText(timeStr,W/2-40,pad+17);
+
+  // Distance / Progress bar
+  const dist=clamp(P.x/PX_M,0,DIST_M);
+  const prog=dist/DIST_M;
+  const barY=H-28;
+  X.fillStyle='rgba(0,0,0,0.6)';
+  X.fillRect(pad,barY,W-pad*2,18);
+  X.strokeStyle='#666';X.strokeRect(pad,barY,W-pad*2,18);
+  const pW=(W-pad*2-4)*prog;
+  X.fillStyle='#ff8800';
+  X.fillRect(pad+2,barY+2,pW,14);
+
+  // Bus icon at end
+  X.fillStyle='#4488cc';
+  X.fillRect(W-pad-22,barY+3,18,12);
+  X.fillStyle='#aaddff';
+  X.fillRect(W-pad-20,barY+5,4,4);X.fillRect(W-pad-14,barY+5,4,4);
+
+  // Adam icon at current position
+  const iconX=pad+4+pW-4;
+  X.fillStyle='#FFD700';
+  X.fillRect(iconX,barY+4,8,10);
+
+  // Distance text
+  X.font='7px "Press Start 2P"';
+  X.fillStyle='#fff';
+  X.fillText(Math.floor(dist)+'m / '+DIST_M+'m',W/2-55,barY+13);
+
+  // Boost indicator
+  if(P.boost){
+    X.font='8px "Press Start 2P"';
+    X.fillStyle='#00ffff';
+    X.shadowBlur=6;X.shadowColor='#00ffff';
+    X.fillText('⚡ SPEED BOOST ⚡',W/2-75,pad+50);
+    X.shadowBlur=0;
+  }
+
+  // Freeze indicator
+  if(P.frozen){
+    const ft=Math.ceil(P.fTimer);
+    X.font='8px "Press Start 2P"';
+    X.fillStyle='#fff';
+    X.fillText('💬 Falder i snak... '+ft+'s',W/2-90,pad+50);
+  }
+}
+
+// ========================
+//  SCREENS
+// ========================
+
+function drawMenu(){
+  // Background
+  drawSky();
+  // Simple stars
+  X.fillStyle='rgba(255,255,255,0.5)';
+  for(let i=0;i<60;i++)X.fillRect(rnd(0,W),rnd(0,H*0.6),rnd(1,2),rnd(1,2));
+
+  // Ground
+  X.fillStyle='#3a3530';
+  X.fillRect(0,GROUND,W,H-GROUND);
+  X.fillStyle='#555045';
+  X.fillRect(0,GROUND,W,3);
+
+  // Title
+  X.save();
+  X.font='28px "Press Start 2P"';
+  X.textAlign='center';
+
+  // Title glow
+  X.shadowBlur=20;X.shadowColor='#ff6600';
+  X.fillStyle='#ff8800';
+  X.fillText('ADAM PÅ',W/2,140);
+  X.fillText('STRØGET',W/2,180);
+
+  X.shadowBlur=10;X.shadowColor='#FFD700';
+  X.font='14px "Press Start 2P"';
+  X.fillStyle='#FFD700';
+  X.fillText('🍟 Curly Fries Runner 🍟',W/2,220);
+
+  X.shadowBlur=0;
+
+  // Instructions
+  X.font='8px "Press Start 2P"';
+  X.fillStyle='#aaa';
+  X.fillText('Adam har været i byen og skal nå bussen!',W/2,280);
+  X.fillText('Saml Curly Fries for energi!',W/2,300);
+
+  X.fillStyle='#888';
+  X.font='7px "Press Start 2P"';
+  X.fillText('🍟 Curly Fries = Energi    🍺 Fadøl = Mere fuld',W/2,340);
+  X.fillText('⚡ Energidrik = Speed    👤 Gammel ven = Stop!',W/2,360);
+
+  X.fillStyle='#777';
+  X.fillText('← → Bevæg    ↑/SPACE Hop',W/2,395);
+
+  // Blink
+  if(Math.floor(gTime_menu*2)%2===0){
+    X.font='10px "Press Start 2P"';
+    X.fillStyle='#fff';
+    X.fillText('TRYK ENTER ELLER SPACE',W/2,450);
+  }
+
+  X.restore();
+}
+
+function drawGameOverScreen(){
+  X.fillStyle='#0a0a1a';X.fillRect(0,0,W,H);
+
+  X.save();X.textAlign='center';
+
+  X.font='28px "Press Start 2P"';
+  X.shadowBlur=20;X.shadowColor='#ff0000';
+  X.fillStyle='#ff3333';
+  X.fillText('GAME OVER',W/2,140);
+  X.shadowBlur=0;
+
+  X.font='9px "Press Start 2P"';
+  X.fillStyle='#ff8888';
+  X.fillText(P.reason,W/2,200);
+
+  const dist=Math.floor(clamp(P.x/PX_M,0,DIST_M));
+  X.fillStyle='#aaa';
+  X.fillText('Distance: '+dist+'m / '+DIST_M+'m',W/2,250);
+
+  const hrs=(gTime/GAME_DUR)*6;
+  let h=23+Math.floor(hrs);let m=Math.floor((hrs%1)*60);
+  if(h>=24)h-=24;
+  X.fillText('Klokken: '+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),W/2,280);
+
+  if(Math.floor(gTime_menu*2)%2===0){
+    X.font='10px "Press Start 2P"';
+    X.fillStyle='#fff';
+    X.fillText('TRYK ENTER ELLER SPACE',W/2,360);
+  }
+  X.restore();
+}
+
+function drawWinScreen(){
+  X.fillStyle='#0a1a0a';X.fillRect(0,0,W,H);
+
+  X.save();X.textAlign='center';
+
+  X.font='22px "Press Start 2P"';
+  X.shadowBlur=20;X.shadowColor='#44ff44';
+  X.fillStyle='#44ff44';
+  X.fillText('ADAM NÅ\'DE BUSSEN!',W/2,130);
+  X.shadowBlur=0;
+
+  X.font='14px "Press Start 2P"';
+  X.shadowBlur=10;X.shadowColor='#FFD700';
+  X.fillStyle='#FFD700';
+  X.fillText('🍟 TILLYKKE! 🍟',W/2,180);
+  X.shadowBlur=0;
+
+  X.font='9px "Press Start 2P"';
+  X.fillStyle='#aaa';
+
+  const hrs=(gTime/GAME_DUR)*6;
+  let h=23+Math.floor(hrs);let m=Math.floor((hrs%1)*60);
+  if(h>=24)h-=24;
+  X.fillText('Tid: '+String(h).padStart(2,'0')+':'+String(m).padStart(2,'0'),W/2,240);
+  X.fillText('Energi tilbage: '+Math.floor(P.nrg*100)+'%',W/2,270);
+  X.fillText('Beruselse: '+Math.floor(P.drunk*100)+'%',W/2,300);
+
+  if(Math.floor(gTime_menu*2)%2===0){
+    X.font='10px "Press Start 2P"';
+    X.fillStyle='#fff';
+    X.fillText('TRYK ENTER ELLER SPACE',W/2,380);
+  }
+  X.restore();
+}
+
+// ========================
+//  GAME LOOP
+// ========================
+let lastT=0;
+let gTime_menu=0;
+
+function loop(ts){
+  const dt=Math.min((ts-lastT)/1000,0.05);
+  lastT=ts;
+  gTime_menu+=dt;
+
+  if(state==='playing')update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// --- INIT ---
+genCobble();
+gTime=0;
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>
